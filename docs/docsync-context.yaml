@@ -1,0 +1,84 @@
+facts:
+  images:
+    - name: standalone_image
+      value: infisical/infisical
+      src: .github/workflows/release-standalone-docker-img-postgres-offical.yml:81
+      match: "infisical/infisical:latest"
+      note: Built from Dockerfile.standalone-infisical (same workflow, line 85).
+    - name: standalone_image_dockerfile
+      value: Dockerfile.standalone-infisical
+      src: .github/workflows/release-standalone-docker-img-postgres-offical.yml:85
+      match: "file: Dockerfile.standalone-infisical"
+    - name: fips_image
+      value: infisical/infisical-fips
+      src: .github/workflows/release-standalone-docker-img-postgres-offical.yml:202
+      match: "infisical/infisical-fips:latest"
+      note: Built from Dockerfile.fips.standalone-infisical (same workflow, line 206).
+    - name: fips_image_dockerfile
+      value: Dockerfile.fips.standalone-infisical
+      src: .github/workflows/release-standalone-docker-img-postgres-offical.yml:206
+      match: "file: Dockerfile.fips.standalone-infisical"
+    - name: image_platforms
+      value: linux/amd64,linux/arm64
+      src: .github/workflows/release-standalone-docker-img-postgres-offical.yml:84
+      match: "platforms: linux/amd64,linux/arm64"
+      near: "file: Dockerfile.standalone-infisical"
+    - name: image_release_tag_pattern
+      value: v0.*.*
+      src: .github/workflows/release-standalone-docker-img-postgres-offical.yml:5
+      match: '"v0.*.*"'
+      note: The image is tagged with the git tag name itself (GITHUB_REF_NAME, line 41), plus latest and the short commit SHA (lines 81-83).
+
+  ports:
+    - name: container_port
+      value: "8080"
+      src: Dockerfile.standalone-infisical:325
+      match: ENV PORT 8080
+    - name: port_default_outside_image
+      value: 8080 when packaged (the Docker image), 4000 otherwise
+      src: backend/src/lib/config/env.ts:274
+      match: "default(IS_PACKAGED ? 8080 : 4000)"
+    - name: prod_compose_port_mapping
+      value: "80:8080"
+      src: docker-compose.prod.yml:16
+      match: "- 80:8080"
+
+  compose:
+    - name: prod_compose_postgres_image
+      value: postgres:14-alpine
+      src: docker-compose.prod.yml:36
+      match: "image: postgres:14-alpine"
+
+  helm:
+    - name: helm_repo_url
+      value: https://dl.cloudsmith.io/public/infisical/helm-charts/helm/charts/
+      src: helm-charts/README.md:9
+      match: "helm repo add infisical 'https://dl.cloudsmith.io/public/infisical/helm-charts/helm/charts/'"
+    - name: core_chart_name
+      value: infisical-standalone
+      src: helm-charts/infisical-standalone-postgres/Chart.yaml:2
+      match: "name: infisical-standalone"
+      note: The chart lives in the infisical-standalone-postgres directory but is named infisical-standalone; readers install it by name.
+    - name: gateway_chart_name
+      value: infisical-gateway
+      src: helm-charts/infisical-gateway/Chart.yaml:2
+      match: "name: infisical-gateway"
+
+  startup:
+    - name: redis_connection_required
+      value: Either REDIS_URL, REDIS_SENTINEL_HOSTS or REDIS_CLUSTER_HOSTS must be defined.
+      src: backend/src/lib/config/env.ts:862
+      match: "Either REDIS_URL, REDIS_SENTINEL_HOSTS or REDIS_CLUSTER_HOSTS  must be defined."
+      note: The server refuses to start without one of the three (refine at env.ts:860-863).
+    - name: auth_secret_legacy_fallback
+      value: AUTH_SECRET falls back to JWT_AUTH_SECRET when unset
+      src: backend/src/lib/config/env.ts:597
+      match: "default(process.env.JWT_AUTH_SECRET)"
+    - name: site_url_trailing_slash_removed
+      value: a trailing slash on SITE_URL is removed
+      src: backend/src/lib/config/env.ts:574
+      match: "removeTrailingSlash(val)"
+    - name: migrations_run_at_startup
+      value: database migrations run automatically when the server starts
+      src: backend/src/main.ts:69
+      match: "await runMigrations({"
