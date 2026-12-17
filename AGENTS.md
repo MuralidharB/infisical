@@ -13,6 +13,7 @@ Until v3 is removed, make every user-facing frontend change in both v3 and v4: p
 
 ## Essential Commands
 
+- `make up-dev` — run the full local stack (PostgreSQL, Redis, backend, frontend, Nginx) from `docker-compose.dev.yml`
 - `make reviewable-api` / `make reviewable-ui` — lint:fix + type:check (run before PRs). Neither checks [`backend/CODE_QUALITY.md`](backend/CODE_QUALITY.md); review backend changes against it yourself.
 - `cd backend && npm run migration:new` — create new DB migration
 - `cd backend && npm run generate:schema` — regenerate Zod types from DB after migration changes
@@ -104,7 +105,9 @@ The backend installs with the npm bundled in Node 26 (11.x), which skips depende
 
 It is a floor, not an exhaustive standard: user-understandable error messages and no pointless 500s, explicit validation on every API input, correct pagination when calling third-party APIs, avoiding deadlock conditions on a small connection pool (thread `tx`, keep transactions short), REST-aligned API interfaces (flag deviations for the author to confirm rather than implementing them silently), and audit log events an admin can actually read.
 
-That list describes what the guide currently covers; it is **not** a test for whether the guide applies. Do not skip it because a change does not look like one of those topics. Read it, then decide which items are relevant.
+That list describes what the guide currently covers; it is **not** a test for whether the guide applies. Do not skip it because a change does not look like one of those topics: the items apply in places they are not obviously about (a bug fix that adds a query inside an existing transaction, a refactor that moves a third-party list call). Read it, then decide which items are relevant.
+
+Some of it needs judgment rather than a mechanical check. The deadlock rules cannot be caught by testing one request at a time. And a design that breaks REST should be raised with the author, with the conforming alternative proposed, rather than implemented silently or quietly "fixed" (some deviations are deliberate).
 
 ### Code Comments
 
@@ -120,7 +123,7 @@ Read [`ANALYTICS.md`](ANALYTICS.md) before adding or changing product analytics.
 
 ### Design System & Voice
 
-The v3 visual system (colors, typography, components, layout) and product voice/content tone are documented in [`DESIGN.md`](DESIGN.md). Read it before producing new UI or user-visible copy.
+The v3 visual system (colors, typography, components, layout) and product voice/content tone are documented in [`DESIGN.md`](DESIGN.md). Read it before producing new UI or user-visible copy. v4 pages under `frontend/src/pages/v4/` use Cipher instead (see [v4 app](frontend/AGENTS.md#v4-app-srcpagesv4)).
 
 ### Documentation
 
@@ -132,7 +135,7 @@ The style guide covers writing for users (not implementers), Mintlify component 
 
 The CLI reference exists twice: `docs/cli/reference.mdx` renders the page, and `docs/cli/reference-agents.mdx` is a plain Markdown copy that agents read. The reference page's Markdown version holds only a pointer to it. When you change a command in one, make the same change in the other (see [docs/CONTRIBUTING.MD](docs/CONTRIBUTING.MD#editing-the-cli-reference)).
 
-Run `make lint-docs-branch` after any change under `docs/`. It runs [Vale](https://vale.sh) over the docs and enforces the mechanical half of the style guide: sentence case in headings and frontmatter titles, product and vendor spellings, spelling against a curated vocabulary, `$` prompts in code blocks, and em dash density. See [docs/CONTRIBUTING.MD](docs/CONTRIBUTING.MD) for how to extend the vocabulary or suppress a rule. It lints only the `.mdx` files the branch touched; `make lint-docs` checks every page. The `Check docs style` GitHub workflow runs that same script, so local and CI agree by construction. Every rule except `Infisical.EmDashes` reports at error level, including `Infisical.UIActions` (click/tap where the verb should be select) and `Infisical.Contractions`, so the run fails if either one reports a finding. `Infisical.EmDashes` reports at warning level and never changes the exit code -- read the printed output, not just the status. Note that Vale cannot see prose indented four or more spaces inside components -- roughly half of this repo -- and reports nothing about what it skipped, so a clean run does not mean a nested page was checked.
+Run `make lint-docs-branch` after any change under `docs/`. It runs [Vale](https://vale.sh) over the docs and enforces the mechanical half of the style guide: sentence case in headings and frontmatter titles, product and vendor spellings, spelling against a curated vocabulary, `$` prompts in code blocks, and em dash density. See [docs/CONTRIBUTING.MD](docs/CONTRIBUTING.MD) for how to extend the vocabulary or suppress a rule. It lints only the `.mdx` files the branch touched; `make lint-docs` checks every page. The `Check docs style` GitHub workflow runs that same script, so local and CI agree by construction. Every rule except `Infisical.EmDashes` reports at error level, including `Infisical.UIActions` (click/tap where the verb should be select) and `Infisical.Contractions`, so the run fails if either one reports a finding. `Infisical.EmDashes` reports at warning level and never changes the exit code -- read the printed output, not just the status. Note that Vale cannot see prose indented four or more spaces inside components -- roughly half of this repo -- and reports nothing about what it skipped, so a clean run does not mean a nested page was checked. A clean run is not a substitute for reading the guide: the judgment calls it cannot check are the ones that matter most.
 
 ### Auth & Permissions
 
@@ -198,180 +201,26 @@ All user-facing "notify me when X happens" features share one domain, Alerting (
 All "someone has to approve this before it happens" features share one module:
 `backend/src/services/approval-policy/`, which owns policies, requests, steps, grants, break-glass, and
 the generic `/v1/<policy-type>/approval-policies` endpoints. Current types: PAM access, certificate
-requests, certificate revocation, certificate deletion, code signing.
+requests, certificate revocation, certificate deletion, code signing. Secret access and secret change approvals also run on this module.
 
-A policy type plugs in through **one** extension point, a `TApprovalResource` (see its doc comment),
-constructed with its own dependencies and registered in the `approvalResources` map in
-`server/routes/index.ts`; that also gives it the generic `/v1/approval-policies/<type>/...` endpoints,
-which every type now uses for policy CRUD, requests, approve, reject and grant revocation. **Do not stand up a per-product approval service, request table, or review
-endpoint**: secret access (`ee/services/access-approval-*`) and secret change
-(`ee/services/secret-change-policy/`, `ee/services/secret-change-request/`) approvals both run on this module and no
-longer read the legacy `access_approval_*` / `secret_approval_*` tables. The one exception is
-`secret_approval_requests_secrets_v2` (and its tags table), which still stores the commits of a secret change request.
-Secret change policies exist only on V3 projects, so older projects have no secret approval path. A secret change policy with `enforceOnSecretImports` refuses same-project imports in the folders it governs that read their source directly: `createImport` and a repoint in `updateImport` return a 400, a folder rename that would carry a direct import there from outside that policy is refused for every actor, including identities the policy bypasses (`findDirectImportEnteringEnforcedPath`), and existing direct imports are never converted, only listed after the policy is saved (`listSecretApprovalPolicyImports` with `isReplication: false`) for the admin to recreate. A product-facing service on top of it (PAM's `pam-access-request-service.ts`) is
-for product vocabulary only: resolving the resource a request names, notifications, and read models.
-Any rule about what is *allowed* belongs in the resource, or the product's own API and the shared API
-stop agreeing.
+- A policy type plugs in through **one** extension point, a `TApprovalResource` (see its doc comment), registered in the
+  `approvalResources` map in `server/routes/index.ts`. **Do not stand up a per-product approval service, request
+  table, or review endpoint.** A product-facing service on top of it (PAM's `pam-access-request-service.ts`) is for
+  product vocabulary only; any rule about what is *allowed* belongs in the resource, or the product's own API and the
+  shared API stop agreeing.
+- Every path in `approval-policy-service.ts` that commits a pending request as cancelled or expired calls
+  `$emitClosures` in the same transaction, or the request's Slack message keeps showing it as pending. Code outside
+  the service closes requests through its methods (`cancelRequest`, `reapScope`, `reapSubject`,
+  `expireOverdueRequests`), never by updating `approval_requests` directly.
+- A type's `postApprovalRoutine` must never throw, because it runs after the approval has committed; report a failed
+  approved action through `approvalPolicyService.notifyApprovedActionFailed` instead.
+- When you add an auto-approval provider or condition, decide whether secrets management may use it and list it in
+  `SECRETS_MANAGEMENT_AUTO_APPROVAL_AVAILABILITY` by hand, so nothing new reaches secrets management by default.
 
-Approver Slack DMs live in `services/approval-policy/slack-direct-message/`; they reach Slack only through Workflow
-Integrations (`chatDeliveryService.sendSlackDirectMessage`, `postSlackEphemeral`, `openSlackModal`), which also verifies
-each click's signature before `approvalSlackInteractionServiceFactory` (the registered interaction handler) sees it. A type opts in by returning `slackDirectMessage` from `buildNotification` for a new request and implementing `allowsSlackDecisions`, which every button click re-checks. The close rewrite takes its wording from the type's alert provider `messageResolver` and skips types without one. A new type needs that resolver too, or its DMs keep showing the request as pending. Clicks act as the approver the DM was sent to, so `approvalSlackInteractionService` refuses anyone without an accepted, active org membership, the same bar as signing in; keep that check when adding another way to decide from outside a session.
-
-Every path in `approval-policy-service.ts` that commits a pending request as cancelled or expired calls `$emitClosures` in the same transaction, or the request's Slack message keeps showing it as pending. Code outside the service closes requests through its methods (`cancelRequest`, `reapScope`, `reapSubject`, `expireOverdueRequests`), never by updating `approval_requests` directly.
-
-A new approval type's `postApprovalRoutine` must never throw, because it runs after the approval has committed. Throwing
-can't undo the approval, would fail the approver's request for an approval that went through, and never reaches the
-requester. `approveRequest` runs it for the approval that completes the request, and `createRequest` runs it for a
-request an auto-approval rule approves, where a throw fails the requester's call instead. When the approved action fails
-there, record the failure in the audit log and call `approvalPolicyService.notifyApprovedActionFailed`, which tells the
-requester and the approvers why (`ApprovalNotificationEvent.ApprovedActionFailed`), leaving out any approver the
-resource's `filterActiveApprovers` drops; the resource's `buildNotification` supplies the wording. Certificate
-revocation (`certificateService.revokeApprovedCertificate`) is the reference. Certificate issuance and renewal
-(`cert-request-policy-factory.ts`) notify through it when the approved action fails, and their
-`filterActiveApprovers` keeps approvers still in the request's Application in any role (or, for a policy without one,
-users still in Certificate Management and every approver group, whose membership is never checked there), but approve
-and reject don't recheck that yet. Read
-`backend/src/services/certificate-request/AGENTS.md` before changing how an issuance or renewal failure is recorded or
-reported.
-
-Auto-approval rules (`approval-policy/auto-approval/`) live on the policy and are evaluated once in
-`createRequest`, outside any transaction, failing closed. Another service becomes checkable by adding a
-provider to `AUTO_APPROVAL_PROVIDER_REGISTRY`, keyed by its App Connection, not by per-product code. When you add
-a provider or condition, decide whether secrets management policies may use it and list it in
-`SECRETS_MANAGEMENT_AUTO_APPROVAL_AVAILABILITY` (`auto-approval-types.ts`), which is listed by hand so
-nothing new reaches secrets management by default. Secret change policies save `autoApproval` on create and
-update through `autoApprovalService.validateConfig` with `availability` set to that constant, which refuses anything
-it doesn't list, and their rule builder reads PAM's `GET /api/v1/approval-policies/secret-change/auto-approval/{catalog,options}`
-(project scope only), whose secret change handlers (`approval-policy-routers/index.ts`) call the secret change policy
-service, which checks SecretApproval permissions and passes the same constant to `getCatalog` and `listOptions`. Those three also take the calling policy's `policyType`, and a
-condition whose `TAutoApprovalConstraint.policyTypes` leaves that type out is never offered or saved; PAM passes no
-availability, so set `policyTypes` on a condition only one product should offer (the Jira ticket's created before /
-after the secret change checks, which read `ctx.changeRequestedAt`). A
-resource gates them per request with `allowsAutoApproval`. A policy may have rules and no approvers (no
-steps): then a request no rule approves is refused at submission, and only break-glass gets past it. The
-engine itself adds a reuse check (`not-used-before`) to every input, answered from the policy's approved
-requests' evidence and claimed under an advisory lock in the auto-approve transaction. The
-stored evidence holds data fetched from that service, so responses return only its outcome (`autoApproval`),
-never `autoApprovalEvidence`.
-
-Secret change requests evaluate the rules only when the user who opened the request asks, never in the secret write
-endpoints, which must not wait on an external call. The opener calls
-`POST /api/v1/secret-approval-requests/:id/auto-approval` with the form fields (a Jira ticket), or with none when the
-policy has a rule that reads no request form field. Each request is checked once, as PAM checks only at creation:
-`$findAutoApprovalBlocker` refuses a request that already has `autoApprovalEvidence`, and a call refused before
-`evaluate` (a malformed or missing field) doesn't count. A request a
-machine identity opened is never auto-approved (`$findAutoApprovalBlocker`), because the requester check and the Jira
-assignee check only know users. `canSubmitAutoApproval` and `policy.isAutoApprovalInputRequired` on
-`GET /api/v1/secret-approval-requests/:id` tell the opener's UI whether to offer the check and whether it needs a field.
-Which rules and conditions passed (`autoApproval` on `GET /api/v1/secret-approval-requests/:id`) goes only to the
-request's approvers and project admins, including an opener who is one of them (with the AI's reasoning hidden, as in
-PAM); any other caller gets `autoApproval` with only `approvedAt` (empty `rules` and `inputs`) once a rule approved it,
-and the submit response gets only `autoApprovedAt`. An approval sets
-`autoApprovedAt` and leaves the request `open`: `mergeSecretApprovalRequest` then needs no reviews, but a user still
-merges it. A rejecting review clears `autoApprovedAt` in `reviewApproval`, and a request with any rejection can't be
-auto-approved (`$findAutoApprovalBlocker`), so a rejection is never overridden by a rule. Because these requests never reach
-`approved`, their reuse check is `hasAutoApprovedRequestLinkingRecord`, and both it and PAM's claim records through
-`claimUnusedAutoApprovalRecords` (`approval-request-fns.ts`).
-
-An `ai` condition has the organization's AI model judge the request against the admin's prompt. It runs last,
-only when the rest of its rule passed and no earlier rule approved, and anything but a clean approval falls
-through to the approvers. See AI Features below.
-
-A `device-posture` condition has no settings: it checks the requester's device against the resource's own device
-posture policy (for PAM, the account template's). Only a resource with `supportsDevicePosture` can hold one, and that
-resource supplies the device check and the policy to judge it by through `getAutoApprovalDevice`; the engine evaluates
-it like any deterministic condition and fails closed without one.
-
-A policy on the global approval system can hand its requests to a delegated approval system (ServiceNow)
-through `backend/src/services/delegated-approval/`, which owns the `delegated_approval_policies` and
-`delegated_approval_requests` rows. Secret access policies opt in with `delegatedApproval: { type, connectionId }`
-on create and update (`ee/services/access-approval-policy/access-approval-policy-service.ts`). A delegated policy has no
-Infisical approvers, cannot use break glass (soft enforcement or bypassers) or self approval, and cannot be
-updated while it has pending requests. Keep those
-rules in `assertDelegatedApprovalPolicyConstraints` when another policy type opts in. Only secret access
-policies may opt in today: `assertPolicyTypeSupportsDelegatedApproval` refuses the rest, and secret change
-policies return it as a 400 rather than dropping the field.
-
-Delivery to the delegated system is asynchronous and goes through the event outbox (see `backend/AGENTS.md`).
-`delegatedApprovalService.createRequest` writes the `delegated_approval_requests` row, stamped with the policy's
-provider as `providerType` so `(providerRequestId, providerType)` can be unique, and emits
-`delegated-approval.request.dispatch-requested` (`delegated-approval-events.ts`) in the caller's transaction, so
-the dispatch is exactly as durable as the request; never enqueue it after commit. The
-`delegated-approval-dispatch` consumer (`delegated-approval/dispatch/delegated-approval-dispatch-consumer.ts`)
-calls the provider inline and moves the row `pending_dispatch` → `waiting_approval` (storing the provider's
-record id in `providerRequestId`) or `failed_dispatch` with a `statusReason` a user can read. A transient
-failure returns `Retry`, so the outbox backs off and tries again (up to `MAX_OUTBOX_ATTEMPTS`), and the reason
-text promises that retry. The outbox flags the last attempt (`TEvent.isFinalAttempt`), and a transient failure
-on it closes the request instead: the delegated row goes `failed` with a reason that says so, the approval
-request goes `cancelled`, and the consumer returns `Failed`. A terminal failure the consumer raises itself (an
-`UnrecoverableError`: SITE_URL unset, the app connection gone, the policy no longer delegated) stays
-`failed_dispatch` on every attempt, because an admin can fix the cause and resend. A user resends a
-`failed_dispatch` request with `POST /api/v1/access-approvals/requests/:requestId/retry-delegated-dispatch`. The
-access approval request service (`ee/services/access-approval-request/`) checks who may retry, and `delegatedApprovalService.retryDispatch` checks the request can be
-retried. A resend supersedes the event still in the outbox rather than running beside it: the row stores the
-live event id in `dispatchEventId`, and a resend writes a new random one (only while the row is
-`failed_dispatch`) and emits the event under it in one transaction. The consumer marks any event whose id no
-longer matches delivered without calling the provider or writing the row, so an older event's last attempt
-can never close a request the user resent, and concurrent resends call the provider once. A batch dispatches up to 10 different requests at once;
-events for one request stay serial. A second event for a request that was already delivered is marked delivered
-without calling the provider. A delegated request has
-no Infisical approvers, so `POST /api/v1/access-approvals/requests/:requestId/cancel-delegated-dispatch` is the only way to close
-one from Infisical: the requester, or anyone who can edit the policy, sets it `cancelled`, which is also how a
-policy blocked by pending requests is freed for editing. Every provider implements `TDelegatedApprovalProvider` against the same
-`TDelegatedApprovalDispatchInput` and registers in `DELEGATED_APPROVAL_PROVIDER_MAP`
-(`delegated-approval/providers/<name>/`); a new policy type adds an arm to `TDelegatedApprovalDispatchDetails` and a
-builder in `DELEGATED_APPROVAL_DISPATCH_DETAILS_BUILDER_MAP` rather than branching in a provider. The consumer
-reads from the primary, never checks the license, and treats bullmq's `UnrecoverableError` as the terminal failure
-signal, returning `Failed` for it and `Retry` for anything else until the last attempt. The callback contract (token issuance now, the inbound route and approve / reject later) is its own
-module, `backend/src/services/delegated-approval-callback/`, so the delegated approval module never grows a
-callback branch. A request gets exactly one callback token for its whole life: it is random, prefixed `inf_ext_`,
-issued on the first dispatch attempt, and stored in `encryptedCallbackToken` under the SecretManager KMS key of
-the request's project (`getOrIssueCallbackToken` resolves the project from the delegated request itself, since
-the inbound route knows only that row) so every retry resends the same value. Never send a provider a token that
-differs from the one stored for the request; the provider keeps the first token it was given and cannot be told
-another, so a mismatch is unrecoverable. The provider calls `POST /api/v1/delegated-approvals/callback` (unauthenticated, IP rate limited)
-with the token in the `Infisical-Approval-Token` header and a body naming the event and the provider's record id;
-the body carries no decision, which a later worker reads back from the provider. The route finds the row by
-`providerRequestId` and checks the token. Only a callback that starts a read-back counts in `callbackAttempts`,
-so the limit bounds read-backs rather than repeats; on the sixth such callback it sets the row `failed` with a
-readable `statusReason` and cancels the attached approval request in the claim's transaction, so the policy is
-freed and the UI stops offering Cancel. That transaction locks the approval request before it claims, the same
-order the decision consumer and cancel take, or failing the request inside it would invert their lock order. A
-refused callback is never counted: the limit closes the request, so counting it would let anyone who knows the
-record id cancel the request, and the token is 256 random bits, so there is nothing to brute force. Every other
-refusal (no row for the record id, bad or missing token, request not `waiting_approval`)
-gets one neutral 403 while the reason goes to the log. An accepted callback only emits an outbox event, and
-only when it wins `claimDecisionRead`: a conditional update of `decisionReadRequestedAt`, in the emit's
-transaction, that one of any number of concurrent callbacks wins. A repeat while a read-back is still in
-flight gets the same 200, emits nothing and is not counted. The last read-back attempt clears
-`decisionReadRequestedAt`, so a callback after the outbox gives up claims immediately. A claim whose worker
-died before that write stays until it is older than `DELEGATED_APPROVAL_DECISION_READ_CLAIM_TTL_MS`
-(70 minutes), which is what lets a fresh notification start one then. The event's `type` is the body's event
-and its id is derived (uuid v5) from the delegated request id plus the attempt count. The
-`delegated-approval-decision` consumer (`backend/src/services/delegated-approval-decision/`, a thin outbox
-adapter over `delegatedApprovalDecisionService.applyDecision` that, like dispatch, reads up to 10 different
-requests at once and one request's events serially) then reads the decision back through the
-policy's app connection: `TDelegatedApprovalProvider.fetchDecision` returns `pending` or a decision with
-the permissions the provider holds, and the consumer answers `Retry` for `pending` (on the last attempt, `Failed`
-with the request left open, `decisionReadRequestedAt` cleared, and a `statusReason` saying Infisical stopped
-checking and the callback has to be sent again), compares the approved
-permissions with the ones it dispatched after both go through `normalizeDelegatedApprovalPermissions` (set
-comparison: padding, order, duplicates and case never count as a change), and finalizes in one transaction
-that locks the approval request, moves the delegated row `waiting_approval` → `approved` / `rejected`, and
-runs the policy type's `postApprovalTxRoutine` from `approvalResources`. A mismatch, a record for another
-request, or any other `UnrecoverableError` goes through `failDelegatedApprovalRequest`: the delegated row
-becomes `failed` with a readable `statusReason`, the approval request is cancelled, and nothing can retry
-it. A request whose requester was deleted (`requesterId` is set null) or is no longer a member of the
-project, directly or through a group (`membershipDAL.isUserProjectMember`), takes the same path before the
-decision is read back. The secret access `postApprovalTxRoutine` refuses a non-member too, on both approval
-paths: removing a member reaps only the privileges that already exist, so one written afterwards would take
-effect if the user were ever added back. Every outcome is audited as
-`ACCESS_APPROVAL_REQUEST_DELEGATED_DECISION` with the `PLATFORM` actor, and
-product notifications (the access request webhook) go through `decisionNotifiers`, never through the
-consumer itself. A new delegated policy type adds its `postApprovalTxRoutine` and decision notifier in
-`delegatedApprovalDecisionMapsFactory`, the same way dispatch details get a builder in
-`DELEGATED_APPROVAL_DISPATCH_DETAILS_BUILDER_MAP`. ServiceNow stamps an immutable `decision` on its record before it posts the callback, so
-the provider reads that field alone and ignores `state`.
+Read [`backend/src/services/approval-policy/AGENTS.md`](backend/src/services/approval-policy/AGENTS.md) before adding a
+policy type or changing Slack DMs, post-approval failures, or auto-approval (including secret change requests). Read
+[`backend/src/services/delegated-approval/AGENTS.md`](backend/src/services/delegated-approval/AGENTS.md) before touching
+delegated approval (ServiceNow): dispatch, the callback route, or the decision read-back.
 
 ### AI Features
 
@@ -438,29 +287,7 @@ When a section in a package file grows past about 30 lines of internals, move th
 4. Add an upgrade impact fragment if self-hosted operators are affected (see Self-Hosted Upgrade Impact)
 5. Run `make reviewable-api` and `make reviewable-ui` before submitting
 
-## Backend Development
-
-**Read the [Backend Code Quality Guide](backend/CODE_QUALITY.md) for any change under `backend/`, and check your work against it before reporting the task done.** Features, refactors, bug fixes, and reviews all count.
-
-It is a short, deliberately non-exhaustive floor: error messages users can understand (and no pointless 500s), validation on every API input, correct pagination when calling third-party APIs, no deadlock conditions on a small connection pool, REST-aligned API interfaces, and audit log events an admin can actually read.
-
-Treat that list as a summary of the guide's current contents, not as a condition for reading it. A change that does not look like any of those topics still gets checked, because the guide grows and because the items apply in places they are not obviously about (a bug fix that adds a query inside an existing transaction, a refactor that moves a third-party list call).
-
-Some of it needs judgment rather than a mechanical check. The deadlock rules cannot be caught by testing one request at a time. And a design that breaks REST should be raised with the author, with the conforming alternative proposed, rather than implemented silently or quietly "fixed" (some deviations are deliberate).
-
-## Documentation
-
-**Use the `docs-style` skill for any work under `docs/`** (`.agents/skills/docs-style/`). It carries the procedure for the [Documentation Style Guide](docs/STYLE_GUIDE.md), including the sentence-level review pass Vale cannot check.
-
-If the user wrote or edited the docs prose themselves, don't just accept it. Tell them the `docs-style` skill can run the review pass over their changes, and offer to run it.
-
-The style guide covers writing for users (not implementers), Mintlify component usage, cross-referencing, page structure, the sentence-level writing rules in section 5, and the bolding and UI conventions in section 11.
-
-Run `make lint-docs-branch` after any change under `docs/` (or `make lint-docs` for the whole site; the `Check docs style` CI check runs the branch variant). It runs [Vale](https://vale.sh) over the docs and enforces the mechanical half of the style guide. A clean run is not a substitute for reading the guide: the judgment calls it cannot check are the ones that matter most. Vale cannot see prose indented inside Mintlify components, so a clean run is not evidence that nested content was checked, and `Infisical.EmDashes` reports at warning level, so its findings never change the exit code.
-
 ## UI Development
-
-When building v3 frontend UI, follow [DESIGN.md](DESIGN.md) for the v3 design system: colors, typography, components, and voice. v4 pages under `frontend/src/pages/v4/` use Cipher instead (see [v4 app](frontend/AGENTS.md#v4-app-srcpagesv4)).
 
 Before deprecating or removing a shared frontend component, follow the component lifecycle rules in [`frontend/AGENTS.md`](frontend/AGENTS.md).
 
